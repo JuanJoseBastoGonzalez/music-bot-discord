@@ -1,0 +1,5 @@
+py-cord[voice] @ git+https://github.com/Pycord-Development/pycord@refs/pull/3159/head
+davey>=0.1.6
+audioop-lts>=0.2.1
+yt-dlp[default]>=2025.1.15
+vosk>=0.3.45
