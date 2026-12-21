@@ -1,10 +1,13 @@
 """Discord music bot: say `musica <song title>` in a voice channel."""
 
 import asyncio
+import gc
 import os
 import re
 import shutil
 import tempfile
+import time
+import unicodedata
 import winreg
 from collections import deque
 
@@ -26,6 +29,7 @@ queues: dict[int, deque[str]] = {}
 text_channels: dict[int, int] = {}
 recording_tasks: dict[int, asyncio.Task] = {}
 monitor_tasks: dict[int, asyncio.Task] = {}
+cleanup_task: asyncio.Task | None = None
 YDL_OPTIONS = {
     "format": "bestaudio[acodec!=none]/bestaudio/best[acodec!=none]",
     "noplaylist": True,
@@ -63,6 +67,7 @@ class SpeechSink(Sink):
         self.users = {}
         self.packet_counts = {}
         self.unknown_packets = 0
+        self.last_voice_packet_at = None
 
     def write(self, data, user):
         if not user:
@@ -76,6 +81,7 @@ class SpeechSink(Sink):
         if self.packet_counts[user.id] == 1:
             print(f"Audio recibido de {user.display_name}")
         if data.pcm:
+            self.last_voice_packet_at = time.monotonic()
             self.audio_buffers.setdefault(user.id, bytearray()).extend(data.pcm)
             self.users[user.id] = user
 
@@ -106,7 +112,7 @@ async def recording_cycle(guild_id: int, voice):
     try:
         while voice.is_connected():
             await record_window(guild_id, voice)
-            if voice.is_playing() or voice.is_paused():
+            if voice.is_playing():
                 print("Estado voz: escucha normal detenida mientras hay canción")
                 return
             await asyncio.sleep(2)
@@ -120,9 +126,14 @@ async def recording_cycle(guild_id: int, voice):
 
 async def record_window(guild_id: int, voice):
     sink = SpeechSink(guild_id)
-    print("Estado voz: GRABANDO durante 8 s")
+    print("Estado voz: GRABANDO (máximo 8 s; terminará tras 1.2 s de silencio)")
     voice.start_recording(sink)
-    await asyncio.sleep(8)
+    deadline = asyncio.get_running_loop().time() + 8
+    while asyncio.get_running_loop().time() < deadline:
+        await asyncio.sleep(0.2)
+        if sink.last_voice_packet_at and time.monotonic() - sink.last_voice_packet_at >= 1.2:
+            print("Estado voz: silencio detectado; cerrando grabación antes del límite")
+            break
     if voice.is_recording():
         voice.stop_recording()
     print("Estado voz: PROCESANDO durante 2 s; grabación detenida")
@@ -137,8 +148,8 @@ async def record_window(guild_id: int, voice):
 
 async def monitor_song(guild_id: int, voice):
     try:
-        while voice.is_connected() and (voice.is_playing() or voice.is_paused()):
-            await asyncio.sleep(30)
+        while voice.is_connected() and voice.is_playing():
+            await asyncio.sleep(10)
             if not voice.is_connected() or not voice.is_playing():
                 return
             print("Estado voz: comprobación durante canción (1 ciclo)")
@@ -146,30 +157,80 @@ async def monitor_song(guild_id: int, voice):
     except asyncio.CancelledError:
         raise
     finally:
-        if recording_tasks.get(guild_id) is asyncio.current_task():
-            recording_tasks.pop(guild_id, None)
+        if monitor_tasks.get(guild_id) is asyncio.current_task():
+            monitor_tasks.pop(guild_id, None)
+
+
+def extract_voice_title(text: str) -> str:
+    """Extract one title from wake-word or natural replacement phrasing."""
+    normalized = "".join(
+        char for char in unicodedata.normalize("NFD", text.casefold())
+        if unicodedata.category(char) != "Mn"
+    )
+    normalized = re.sub(r"[^\w\s'-]", " ", normalized)
+    normalized = re.sub(r"\s+", " ", normalized).strip()
+
+    replacement = re.search(
+        r"(?<!\w)cambia(?:la|\s+la)(?:\s+cancion)?\s+(?:por|a)\s+(.+)", normalized
+    )
+    if replacement:
+        return " ".join(replacement.group(1).split()[:8])
+
+    parts = [part.strip() for part in re.split(r"\bmusica\b", normalized) if part.strip()]
+    if parts:
+        # Vosk may include the wake phrase twice in one final transcript.
+        # Collapse identical title chunks instead of searching the whole sentence.
+        title = parts[-1]
+        return " ".join(title.split()[:8])
+    return ""
 
 
 async def handle_transcript(guild_id: int, user_id: int, text: str):
-    match = re.search(r"\bm[uú]sica\b\s+(.+)", text, re.IGNORECASE)
     guild = bot.get_guild(guild_id)
-    if not match or not guild:
+    if not guild:
         return
     text_channel_id = text_channels.get(guild_id)
     text_channel = bot.get_channel(text_channel_id) if text_channel_id else None
-    if text_channel:
-        await text_channel.send(f"🎙️ Escuché: **{discord.utils.escape_markdown(text)}**")
     member = guild.get_member(user_id)
     if not member or not member.voice or not member.voice.channel:
         return
     voice = guild.voice_client
-    if voice is None:
+    if voice is None or not voice.is_connected():
         voice = await member.voice.channel.connect()
         recording_tasks[guild_id] = asyncio.create_task(recording_cycle(guild_id, voice))
     elif voice.channel != member.voice.channel:
         await voice.move_to(member.voice.channel)
-    title_words = match.group(1).strip().split()[:8]
-    query = " ".join(title_words)
+
+    normalized = "".join(
+        char for char in unicodedata.normalize("NFD", text.casefold())
+        if unicodedata.category(char) != "Mn"
+    )
+    if text_channel:
+        await text_channel.send(f"🎙️ Escuché: **{discord.utils.escape_markdown(text)}**")
+
+    if re.search(r"\b(pausa|paus[aá])\b", normalized):
+        if voice.is_paused():
+            await report_playback(guild_id, "La canción ya estaba pausada.")
+        elif voice.is_playing():
+            voice.pause()
+            task = recording_tasks.get(guild_id)
+            if not task or task.done():
+                recording_tasks[guild_id] = asyncio.create_task(recording_cycle(guild_id, voice))
+            await report_playback(guild_id, "⏸️ Pausé la canción por voz.")
+        else:
+            await report_playback(guild_id, "No hay una canción reproduciéndose para pausar.")
+        return
+
+    if re.search(r"\b(continua|reanuda|sigue)\b", normalized):
+        if voice.is_paused():
+            voice.resume()
+            monitor_tasks[guild_id] = asyncio.create_task(monitor_song(guild_id, voice))
+            await report_playback(guild_id, "▶️ Continúo reproduciendo.")
+        else:
+            await report_playback(guild_id, "No hay una canción pausada para continuar.")
+        return
+
+    query = extract_voice_title(text)
     if not query:
         return
     queue = queues.setdefault(guild_id, deque())
@@ -177,11 +238,11 @@ async def handle_transcript(guild_id: int, user_id: int, text: str):
     if replacing_current:
         queue.clear()
     queue.append(query)
-    print(f"Comando de voz: música {query}")
+    print(f"Comando de voz: cambia a {query}")
     if replacing_current:
-        await report_playback(guild_id, f"⏭️ Cambio solicitado: detengo la canción actual y pongo **{discord.utils.escape_markdown(query)}**.")
+        await report_playback(guild_id, f"⏭️ Cambio solicitado: pongo **{discord.utils.escape_markdown(query)}**.")
         voice.stop()
-    elif not voice.is_playing() and not voice.is_paused() and len(queue) == 1:
+    elif len(queue) == 1:
         await play_next(guild_id)
 
 
@@ -279,7 +340,17 @@ async def play_next(guild_id: int):
 
 @bot.event
 async def on_ready():
+    global cleanup_task
     print(f"Conectado como {bot.user}. Di 'música' y el título dentro de un canal de voz.")
+    if cleanup_task is None or cleanup_task.done():
+        cleanup_task = asyncio.create_task(periodic_memory_cleanup())
+
+
+async def periodic_memory_cleanup():
+    while not bot.is_closed():
+        await asyncio.sleep(78)
+        reclaimed = await asyncio.to_thread(gc.collect)
+        print(f"Limpieza de memoria: recolectados {reclaimed} objetos; bot sigue activo.")
 
 
 @bot.event
@@ -361,8 +432,11 @@ async def pausa(ctx: commands.Context):
         return
     voice.pause()
     monitor = monitor_tasks.pop(ctx.guild.id, None)
-    if monitor and not monitor.done():
+    if monitor and not monitor.done() and monitor is not asyncio.current_task():
         monitor.cancel()
+    task = recording_tasks.get(ctx.guild.id)
+    if not task or task.done():
+        recording_tasks[ctx.guild.id] = asyncio.create_task(recording_cycle(ctx.guild.id, voice))
     await ctx.reply("⏸️ Canción pausada.")
 
 
