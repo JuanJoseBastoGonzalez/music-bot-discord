@@ -73,7 +73,9 @@ Cada 78 segundos el bot ejecuta la recolección de basura de Python en un hilo d
 | --- | --- |
 | **“música [título]”** o **“canción [título]”** | Busca y reproduce el título. La palabra clave puede aparecer después de otras palabras. |
 | **“pon [título]”**, **“ponme [título]”** o **“pon otra [título]”** | Busca el título y cambia a la nueva canción. |
+| **“reproduce [título]”**, **“reproducir [título]”** o **“reproduce la canción [título]”** | Busca el título y cambia a esa canción, por ejemplo: “reproducir Rata Blanca”. |
 | **“cámbiala por [título]”**, **“cambia la canción por [título]”** o **“cambia la por [título]”** | Cambia la canción actual por el título indicado. |
+| Si se oye una palabra dudosa como **“reproducen”** o **“musical”**, el bot pregunta si quiere cambiar a un título que haya reconocido después de esa palabra. | Responde por voz **“sí”**, **“cambiar”**, **“cámbiala”** o **“cambiarla”** para confirmar; di **“no”** o **“abortar”** para ignorarlo. La confirmación caduca en 25 segundos. |
 | **“pausa la canción”**, **“pausa la música”**, **“detén la canción”** o **“para la música”** | Pausa la reproducción. Requiere una orden de pausa y la palabra “canción” o “música”. |
-| **“continúa la canción”**, **“reanuda la música”** o **“reproduce la canción”** | Reanuda la canción si está pausada. Requiere una orden de reanudación y “canción” o “música”. |
+| **“continúa la canción”**, **“reanuda la música”** o **“reproduce la canción”** sin un título | Reanuda la canción si está pausada. Requiere una orden de reanudación y “canción” o “música”. |
 | **“desconecta el bot”**, **“desconectar bot”**, **“sal del canal”** o **“salte del canal”** | Detiene la reproducción y la escucha, y desconecta el bot del canal de voz. |

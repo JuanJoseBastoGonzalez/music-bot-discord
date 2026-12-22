@@ -31,6 +31,9 @@ queues: dict[int, deque[str]] = {}
 text_channels: dict[int, int] = {}
 recording_tasks: dict[int, asyncio.Task] = {}
 monitor_tasks: dict[int, asyncio.Task] = {}
+pending_song_confirmations: dict[int, dict] = {}
+voice_connect_locks: dict[int, asyncio.Lock] = {}
+lost_voice_notices: set[int] = set()
 cleanup_task: asyncio.Task | None = None
 YDL_OPTIONS = {
     "format": "bestaudio[acodec!=none]/bestaudio/best[acodec!=none]",
@@ -242,7 +245,6 @@ async def monitor_song(guild_id: int, voice):
         raise
     except Exception as exc:
         print(f"Estado voz: falló la comprobación durante la canción: {type(exc).__name__}: {exc}")
-        await report_playback(guild_id, "⚠️ Se interrumpió la escucha por voz. Si el bot salió del canal, usa `!entrar` para conectarlo de nuevo.")
     finally:
         if monitor_tasks.get(guild_id) is asyncio.current_task():
             monitor_tasks.pop(guild_id, None)
@@ -260,7 +262,8 @@ def extract_voice_title(text: str) -> str:
     # Commands can appear anywhere in the transcript: Vosk often adds a name
     # or a few filler words before the actual request.
     replacement_patterns = (
-        r"(?<!\w)cambia(?:la|\s+la)(?:\s+cancion)?\s+(?:por|a)\s+(.+)",
+        r"(?<!\w)(?:reproduce|reproducir)\s+(?:(?:la\s+)?(?:cancion|musica)\s+)?(.+)",
+        r"(?<!\w)cambia(?:r)?(?:la|\s+la)(?:\s+cancion)?\s+(?:por|a)\s+(.+)",
         r"(?<!\w)(?:pon(?:me)?\s+)?otra\s+(?:(?:la\s+)?cancion\s+)?(.+)",
         r"(?<!\w)pon(?:me)?\s+(?:(?:la\s+)?cancion\s+)?(.+)",
         r"(?<!\w)cambia\s+(?:(?:la\s+)?cancion\s+)?(?:por|a)\s+(.+)",
@@ -269,8 +272,14 @@ def extract_voice_title(text: str) -> str:
         replacement = re.search(pattern, normalized)
         if replacement:
             title = replacement.group(1).strip()
-            if title:
+            if title and title not in {"cancion", "la cancion", "musica", "la musica"}:
                 return " ".join(title.split()[:8])
+
+    if re.search(
+        r"\b(?:reproduce|reproducir)\s+(?:(?:la|el)\s+)?(?:cancion|musica)\s*$",
+        normalized,
+    ):
+        return ""
 
     if re.search(r"\b(?:musica|cancion)\b", normalized):
         parts = [
@@ -285,6 +294,31 @@ def extract_voice_title(text: str) -> str:
     return ""
 
 
+def extract_uncertain_song_title(normalized: str) -> str:
+    """Get a possible title after common near-miss song wake words."""
+    match = re.search(
+        r"\b(?:reproducen|reproduzcan|reproduzca|reproduciendo|reproduceme|"
+        r"musical|musicales|musicalmente)\b\s*(.*)",
+        normalized,
+    )
+    if not match:
+        return ""
+    candidate = match.group(1).strip(" -'")
+    candidate = re.sub(r"^(?:(?:la|el)\s+)?(?:cancion|musica)\s+", "", candidate)
+    candidate = re.sub(r"^(?:por favor|porfa|de|a)\s+", "", candidate)
+    words = candidate.split()
+    return " ".join(words[:8]) if words else ""
+
+
+def confirmation_answer(normalized: str) -> bool | None:
+    """Return True for affirmative, False for rejection, or None otherwise."""
+    if re.search(r"\b(?:no|abortar|cancela|cancelar)\b", normalized):
+        return False
+    if re.search(r"\b(?:si|cambiar|cambiala|cambiarla)\b", normalized):
+        return True
+    return None
+
+
 async def handle_transcript(guild_id: int, user_id: int, text: str):
     guild = bot.get_guild(guild_id)
     if not guild:
@@ -296,6 +330,22 @@ async def handle_transcript(guild_id: int, user_id: int, text: str):
         char for char in unicodedata.normalize("NFD", text.casefold())
         if unicodedata.category(char) != "Mn"
     )
+    confirmation = pending_song_confirmations.get(guild_id)
+    confirmed_title = ""
+    if confirmation:
+        if time.monotonic() >= confirmation["expires_at"]:
+            pending_song_confirmations.pop(guild_id, None)
+            await report_playback(guild_id, "⌛ Caducó la confirmación; no cambié la canción.")
+        elif confirmation["user_id"] == user_id:
+            answer = confirmation_answer(normalized)
+            if answer is False:
+                pending_song_confirmations.pop(guild_id, None)
+                await report_playback(guild_id, "👌 Entendido; mantengo la canción actual.")
+                return
+            if answer is True:
+                confirmed_title = confirmation["title"]
+                pending_song_confirmations.pop(guild_id, None)
+
     pause_command = re.search(
         r"\b(?:pausa|pausar|pausala|pausarla|para|parar|deten|detener|detenla|stop)\b"
         r".*\b(?:cancion|musica)\b",
@@ -310,8 +360,13 @@ async def handle_transcript(guild_id: int, user_id: int, text: str):
         r".*\b(?:cancion|musica)\b",
         normalized,
     )
-    query = extract_voice_title(text)
-    if not disconnect_command and not pause_command and not resume_command and not query:
+    query = confirmed_title or extract_voice_title(text)
+    if query and re.search(r"\b(?:reproduce|reproducir)\b", normalized):
+        # A named title after "reproduce/reproducir" is a new song request,
+        # even if Vosk also included the word "canción" in the phrase.
+        resume_command = None
+    uncertain_title = extract_uncertain_song_title(normalized) if not query else ""
+    if not disconnect_command and not pause_command and not resume_command and not query and not uncertain_title:
         return
 
     voice = guild.voice_client
@@ -319,8 +374,10 @@ async def handle_transcript(guild_id: int, user_id: int, text: str):
         if disconnect_command:
             await report_playback(guild_id, "Ya estaba desconectado del canal de voz.")
             return
-        print("Estado voz: recibí una orden válida, pero el bot ya no está conectado; no intentaré reconectar desde el monitor.")
-        await report_playback(guild_id, "⚠️ Perdí la conexión de voz. Usa `!entrar` para volver a conectar el bot.")
+        if guild_id not in lost_voice_notices:
+            lost_voice_notices.add(guild_id)
+            print("Estado voz: recibí una orden válida, pero el bot ya no está conectado; no intentaré reconectar desde el monitor.")
+            await report_playback(guild_id, "⚠️ Perdí la conexión de voz. Usa `!entrar` para volver a conectar el bot.")
         return
     if voice.channel != member.voice.channel:
         await report_playback(guild_id, "Estás en otro canal de voz; muévete al canal donde está el bot para darle órdenes.")
@@ -366,6 +423,21 @@ async def handle_transcript(guild_id: int, user_id: int, text: str):
             await report_playback(guild_id, "▶️ Continúo reproduciendo.")
         else:
             await report_playback(guild_id, "No hay una canción pausada para continuar.")
+        return
+
+    if uncertain_title:
+        pending_song_confirmations[guild_id] = {
+            "user_id": user_id,
+            "title": uncertain_title,
+            "expires_at": time.monotonic() + 25,
+        }
+        await report_playback(
+            guild_id,
+            f"🤔 ¿Quieres cambiar la canción por **{discord.utils.escape_markdown(uncertain_title)}**? "
+            "Responde por voz **sí** o **cámbiala** para cambiarla; di **no** o **abortar** para ignorarlo. "
+            "Tienes 25 segundos.",
+        )
+        print(f"Confirmación de canción pendiente por voz: {uncertain_title}")
         return
 
     queue = queues.setdefault(guild_id, deque())
@@ -452,9 +524,31 @@ async def report_playback(guild_id: int, text: str):
         await channel.send(text)
 
 
+async def ensure_voice_connection(channel):
+    """Serialize voice joins/moves and replace stale clients before reconnecting."""
+    guild = channel.guild
+    lock = voice_connect_locks.setdefault(guild.id, asyncio.Lock())
+    async with lock:
+        voice = guild.voice_client
+        if voice is not None and voice.is_connected():
+            if voice.channel != channel:
+                await voice.move_to(channel, timeout=60)
+            lost_voice_notices.discard(guild.id)
+            return voice
+        if voice is not None:
+            try:
+                await voice.disconnect(force=True)
+            except (asyncio.TimeoutError, discord.DiscordException):
+                pass
+        voice = await channel.connect(cls=SafeVoiceClient, timeout=60, reconnect=True)
+        lost_voice_notices.discard(guild.id)
+        return voice
+
+
 async def play_next(guild_id: int):
     guild = bot.get_guild(guild_id)
-    if not guild or not guild.voice_client:
+    if not guild or not guild.voice_client or not guild.voice_client.is_connected():
+        print("No empiezo la reproducción: el bot no tiene una conexión de voz activa.")
         return
     queue = queues.get(guild_id, deque())
     if not queue:
@@ -530,11 +624,11 @@ async def on_message(message: discord.Message):
         if not isinstance(member, discord.Member) or not member.voice or not member.voice.channel:
             await message.reply("Entra primero a un canal de voz y vuelve a escribir `música` seguido del nombre.")
         else:
-            voice = message.guild.voice_client
-            if voice is None:
-                voice = await member.voice.channel.connect(cls=SafeVoiceClient)
-            elif voice.channel != member.voice.channel:
-                await voice.move_to(member.voice.channel)
+            try:
+                voice = await ensure_voice_connection(member.voice.channel)
+            except (asyncio.TimeoutError, discord.DiscordException) as exc:
+                await message.reply(f"No pude conectarme al canal de voz ({type(exc).__name__}). Espera unos segundos y prueba `!entrar`.")
+                return
             queue = queues.setdefault(message.guild.id, deque())
             queue.append(match.group(1).strip())
             if not voice.is_playing() and not voice.is_paused() and len(queue) == 1:
@@ -549,25 +643,15 @@ async def entrar(ctx: commands.Context):
     if not ctx.guild or not isinstance(ctx.author, discord.Member) or not ctx.author.voice:
         await ctx.reply("Entra a un canal de voz y ejecuta `!entrar` desde un canal de texto.")
         return
-    voice = ctx.guild.voice_client
-    if voice is not None and not voice.is_connected():
-        for task_map in (recording_tasks, monitor_tasks):
-            old_task = task_map.pop(ctx.guild.id, None)
-            if old_task and not old_task.done():
-                old_task.cancel()
-        try:
-            await voice.disconnect(force=True)
-        except (discord.DiscordException, asyncio.TimeoutError):
-            pass
-        voice = None
     try:
-        if voice is None:
-            voice = await ctx.author.voice.channel.connect(cls=SafeVoiceClient, timeout=20)
-        elif voice.channel != ctx.author.voice.channel:
-            await voice.move_to(ctx.author.voice.channel)
+        voice = await ensure_voice_connection(ctx.author.voice.channel)
     except (asyncio.TimeoutError, discord.DiscordException) as exc:
-        await ctx.reply(f"No pude conectarme al canal de voz ({type(exc).__name__}). Inténtalo otra vez en unos segundos.")
+        await ctx.reply(f"No pude conectarme al canal de voz ({type(exc).__name__}). Espera unos segundos y prueba `!entrar` otra vez.")
         return
+    for task_map in (recording_tasks, monitor_tasks):
+        old_task = task_map.pop(ctx.guild.id, None)
+        if old_task and not old_task.done() and old_task is not asyncio.current_task():
+            old_task.cancel()
     text_channels[ctx.guild.id] = ctx.channel.id
     old_task = recording_tasks.get(ctx.guild.id)
     if old_task and not old_task.done():
@@ -673,11 +757,11 @@ async def cancion(ctx: commands.Context, *, titulo: str = ""):
     if not ctx.guild or not isinstance(ctx.author, discord.Member) or not ctx.author.voice:
         await ctx.reply("Entra primero a un canal de voz para que pueda reproducirla.")
         return
-    voice = ctx.guild.voice_client
-    if voice is None:
-        voice = await ctx.author.voice.channel.connect(cls=SafeVoiceClient)
-    elif voice.channel != ctx.author.voice.channel:
-        await voice.move_to(ctx.author.voice.channel)
+    try:
+        voice = await ensure_voice_connection(ctx.author.voice.channel)
+    except (asyncio.TimeoutError, discord.DiscordException) as exc:
+        await ctx.reply(f"No pude conectarme al canal de voz ({type(exc).__name__}). Espera unos segundos y prueba `!entrar`.")
+        return
     text_channels[ctx.guild.id] = ctx.channel.id
     query = titulo.strip()
     queue = queues.setdefault(ctx.guild.id, deque())
