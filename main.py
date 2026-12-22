@@ -15,6 +15,7 @@ import discord
 import yt_dlp
 import json
 import audioop
+import webrtcvad
 from discord.ext import commands
 from vosk import Model, KaldiRecognizer, SetLogLevel
 from discord.sinks import Sink
@@ -80,7 +81,7 @@ def refresh_windows_path():
 
 
 class SpeechSink(Sink):
-    """Buffer short voice windows; run recognition only after each window ends."""
+    """Use WebRTC VAD to retain utterances and discard non-speech audio."""
     def __init__(self, guild_id: int):
         super().__init__()
         self.guild_id = guild_id
@@ -88,7 +89,25 @@ class SpeechSink(Sink):
         self.users = {}
         self.packet_counts = {}
         self.unknown_packets = 0
-        self.last_voice_packet_at = None
+        self.vad = webrtcvad.Vad(2)
+        self.frame_bytes = 48000 * 2 * 20 // 1000  # mono, 16-bit, 20 ms
+        self.pre_roll_frames = 15  # retain 300 ms before VAD activation
+        self.frame_buffers: dict[int, bytearray] = {}
+        self.pre_roll: dict[int, deque[bytes]] = {}
+        self.last_speech_at: dict[int, float] = {}
+        self.speech_started_at: dict[int, float] = {}
+
+    @property
+    def speech_started(self):
+        return bool(self.speech_started_at)
+
+    @property
+    def latest_speech_at(self):
+        return max(self.last_speech_at.values(), default=None)
+
+    @property
+    def latest_speech_started_at(self):
+        return min(self.speech_started_at.values(), default=None)
 
     def write(self, data, user):
         if not user:
@@ -102,9 +121,27 @@ class SpeechSink(Sink):
         if self.packet_counts[user.id] == 1:
             print(f"Audio recibido de {user.display_name}")
         if data.pcm:
-            self.last_voice_packet_at = time.monotonic()
-            self.audio_buffers.setdefault(user.id, bytearray()).extend(data.pcm)
             self.users[user.id] = user
+            mono_pcm = audioop.tomono(data.pcm, 2, 0.5, 0.5)
+            pending = self.frame_buffers.setdefault(user.id, bytearray())
+            pending.extend(mono_pcm)
+            ring = self.pre_roll.setdefault(user.id, deque(maxlen=self.pre_roll_frames))
+            while len(pending) >= self.frame_bytes:
+                frame = bytes(pending[:self.frame_bytes])
+                del pending[:self.frame_bytes]
+                voiced = self.vad.is_speech(frame, 48000)
+                now = time.monotonic()
+                if not self.speech_started_at.get(user.id):
+                    ring.append(frame)
+                    if not voiced:
+                        continue
+                    self.speech_started_at[user.id] = now
+                    self.audio_buffers.setdefault(user.id, bytearray()).extend(b"".join(ring))
+                    ring.clear()
+                else:
+                    self.audio_buffers[user.id].extend(frame)
+                if voiced:
+                    self.last_speech_at[user.id] = now
 
     def cleanup(self):
         # Keep buffered packets until the cycle task processes them.
@@ -116,8 +153,7 @@ class SpeechSink(Sink):
             user = self.users.get(user_id)
             if not raw_pcm or not user or not speech_model:
                 continue
-            mono_pcm = audioop.tomono(bytes(raw_pcm), 2, 0.5, 0.5)
-            pcm, _ = audioop.ratecv(mono_pcm, 2, 1, 48000, 16000, None)
+            pcm, _ = audioop.ratecv(bytes(raw_pcm), 2, 1, 48000, 16000, None)
             recognizer = KaldiRecognizer(speech_model, 16000)
             recognizer.SetWords(True)
             recognizer.AcceptWaveform(pcm)
@@ -151,24 +187,29 @@ async def recording_cycle(guild_id: int, voice):
 
 async def record_window(guild_id: int, voice):
     sink = SpeechSink(guild_id)
-    print("Estado voz: GRABANDO (máximo 4 s; terminará tras 1.8 s de silencio)")
+    print("Estado voz: VAD esperando voz (hasta 4 s); conservaré hasta 8 s de frase")
     voice.start_recording(sink)
-    deadline = asyncio.get_running_loop().time() + 4
-    while asyncio.get_running_loop().time() < deadline:
-        await asyncio.sleep(0.2)
-        captured_bytes = sum(len(buffer) for buffer in sink.audio_buffers.values())
-        captured_seconds = captured_bytes / (48000 * 2 * 2)
-        if (
-            captured_seconds >= 1.0
-            and sink.last_voice_packet_at
-            and time.monotonic() - sink.last_voice_packet_at >= 1.8
-        ):
-            print("Estado voz: silencio detectado; cerrando grabación antes del límite")
-            break
+    loop = asyncio.get_running_loop()
+    wait_deadline = loop.time() + 4
+    utterance_deadline = None
+    while loop.time() < (utterance_deadline or wait_deadline):
+        await asyncio.sleep(0.05)
+        if sink.speech_started and utterance_deadline is None:
+            utterance_deadline = sink.latest_speech_started_at + 8
+            print("Estado voz: actividad detectada; capturando frase")
+        if sink.speech_started:
+            last_speech = sink.latest_speech_at
+            if last_speech and time.monotonic() - last_speech >= 0.8:
+                print("Estado voz: VAD detectó 0.8 s de silencio; procesando frase")
+                break
     if voice.is_recording():
         voice.stop_recording()
     captured_bytes = sum(len(buffer) for buffer in sink.audio_buffers.values())
-    print("Estado voz: PROCESANDO durante 2 s; grabación detenida")
+    if not sink.speech_started:
+        print("Estado voz: no se detectó voz en 4 s; vuelvo a esperar")
+    elif utterance_deadline and loop.time() >= utterance_deadline:
+        print("Estado voz: alcanzado el máximo de 8 s; procesando frase")
+    print("Estado voz: PROCESANDO; grabación detenida")
     results = await asyncio.to_thread(sink.transcribe_window)
     for user_id, text, confidence in results:
         print(f"Transcripción local ({user_id}, confianza {confidence:.2f}): {text}")
@@ -181,10 +222,12 @@ async def record_window(guild_id: int, voice):
         if captured_bytes == 0 and sink.unknown_packets:
             print(f"Estado voz: llegaron {sink.unknown_packets} paquetes sin usuario asociado (SSRC).")
         elif captured_bytes == 0:
-            print("Estado voz: no llegó ningún paquete; habla dentro del canal durante la ventana GRABANDO y comprueba que Discord no esté en Push-to-Talk sin pulsar.")
+            if sink.packet_counts:
+                print("Estado voz: llegaron paquetes, pero VAD no detectó voz; vuelvo a esperar")
+            else:
+                print("Estado voz: no llegó ningún paquete; comprueba que estés hablando en el canal y que Discord no esté en Push-to-Talk sin pulsar.")
         else:
-            print(f"Estado voz: Vosk no reconoció palabras (audio capturado: {captured_bytes / (48000 * 2 * 2):.1f} s)")
-    await asyncio.sleep(2)
+            print(f"Estado voz: Vosk no reconoció palabras (audio capturado: {captured_bytes / (48000 * 2):.1f} s)")
 
 
 async def monitor_song(guild_id: int, voice):
@@ -197,6 +240,9 @@ async def monitor_song(guild_id: int, voice):
             await record_window(guild_id, voice)
     except asyncio.CancelledError:
         raise
+    except Exception as exc:
+        print(f"Estado voz: falló la comprobación durante la canción: {type(exc).__name__}: {exc}")
+        await report_playback(guild_id, "⚠️ Se interrumpió la escucha por voz. Si el bot salió del canal, usa `!entrar` para conectarlo de nuevo.")
     finally:
         if monitor_tasks.get(guild_id) is asyncio.current_task():
             monitor_tasks.pop(guild_id, None)
@@ -246,13 +292,6 @@ async def handle_transcript(guild_id: int, user_id: int, text: str):
     member = guild.get_member(user_id)
     if not member or not member.voice or not member.voice.channel:
         return
-    voice = guild.voice_client
-    if voice is None or not voice.is_connected():
-        voice = await member.voice.channel.connect(cls=SafeVoiceClient)
-        recording_tasks[guild_id] = asyncio.create_task(recording_cycle(guild_id, voice))
-    elif voice.channel != member.voice.channel:
-        await voice.move_to(member.voice.channel)
-
     normalized = "".join(
         char for char in unicodedata.normalize("NFD", text.casefold())
         if unicodedata.category(char) != "Mn"
@@ -262,6 +301,51 @@ async def handle_transcript(guild_id: int, user_id: int, text: str):
         r".*\b(?:cancion|musica)\b",
         normalized,
     )
+    disconnect_command = re.search(
+        r"\b(?:desconecta|desconectar)\s+(?:el\s+)?bot\b|\b(?:sal|salte)\s+del\s+canal\b",
+        normalized,
+    )
+    resume_command = re.search(
+        r"\b(?:continua|continuar|reanuda|reanudar|sigue|seguir|retoma|retomar|play|reproduce|reproducir)\b"
+        r".*\b(?:cancion|musica)\b",
+        normalized,
+    )
+    query = extract_voice_title(text)
+    if not disconnect_command and not pause_command and not resume_command and not query:
+        return
+
+    voice = guild.voice_client
+    if voice is None or not voice.is_connected():
+        if disconnect_command:
+            await report_playback(guild_id, "Ya estaba desconectado del canal de voz.")
+            return
+        print("Estado voz: recibí una orden válida, pero el bot ya no está conectado; no intentaré reconectar desde el monitor.")
+        await report_playback(guild_id, "⚠️ Perdí la conexión de voz. Usa `!entrar` para volver a conectar el bot.")
+        return
+    if voice.channel != member.voice.channel:
+        await report_playback(guild_id, "Estás en otro canal de voz; muévete al canal donde está el bot para darle órdenes.")
+        return
+
+    if disconnect_command:
+        await report_playback(guild_id, "👋 Desconectando del canal de voz por orden de voz.")
+        queues.pop(guild_id, None)
+        for task_map in (recording_tasks, monitor_tasks):
+            task = task_map.pop(guild_id, None)
+            if task and task is not asyncio.current_task() and not task.done():
+                task.cancel()
+        try:
+            if voice.is_recording():
+                voice.stop_recording()
+        except discord.DiscordException as exc:
+            print(f"No pude detener la grabación limpiamente antes de salir: {exc}")
+        if voice.is_playing() or voice.is_paused():
+            voice.stop()
+        try:
+            await voice.disconnect(force=True)
+        except (asyncio.TimeoutError, discord.DiscordException) as exc:
+            print(f"Error al desconectar por voz: {type(exc).__name__}: {exc}")
+        return
+
     if pause_command:
         if voice.is_paused():
             await report_playback(guild_id, "La canción ya estaba pausada.")
@@ -275,11 +359,6 @@ async def handle_transcript(guild_id: int, user_id: int, text: str):
             await report_playback(guild_id, "No hay una canción reproduciéndose para pausar.")
         return
 
-    resume_command = re.search(
-        r"\b(?:continua|continuar|reanuda|reanudar|sigue|seguir|retoma|retomar|play|reproduce|reproducir)\b"
-        r".*\b(?:cancion|musica)\b",
-        normalized,
-    )
     if resume_command:
         if voice.is_paused():
             voice.resume()
@@ -289,9 +368,6 @@ async def handle_transcript(guild_id: int, user_id: int, text: str):
             await report_playback(guild_id, "No hay una canción pausada para continuar.")
         return
 
-    query = extract_voice_title(text)
-    if not query:
-        return
     queue = queues.setdefault(guild_id, deque())
     replacing_current = voice.is_playing() or voice.is_paused()
     if replacing_current:
@@ -474,16 +550,30 @@ async def entrar(ctx: commands.Context):
         await ctx.reply("Entra a un canal de voz y ejecuta `!entrar` desde un canal de texto.")
         return
     voice = ctx.guild.voice_client
-    if voice is None:
-        voice = await ctx.author.voice.channel.connect(cls=SafeVoiceClient)
-    elif voice.channel != ctx.author.voice.channel:
-        await voice.move_to(ctx.author.voice.channel)
+    if voice is not None and not voice.is_connected():
+        for task_map in (recording_tasks, monitor_tasks):
+            old_task = task_map.pop(ctx.guild.id, None)
+            if old_task and not old_task.done():
+                old_task.cancel()
+        try:
+            await voice.disconnect(force=True)
+        except (discord.DiscordException, asyncio.TimeoutError):
+            pass
+        voice = None
+    try:
+        if voice is None:
+            voice = await ctx.author.voice.channel.connect(cls=SafeVoiceClient, timeout=20)
+        elif voice.channel != ctx.author.voice.channel:
+            await voice.move_to(ctx.author.voice.channel)
+    except (asyncio.TimeoutError, discord.DiscordException) as exc:
+        await ctx.reply(f"No pude conectarme al canal de voz ({type(exc).__name__}). Inténtalo otra vez en unos segundos.")
+        return
     text_channels[ctx.guild.id] = ctx.channel.id
     old_task = recording_tasks.get(ctx.guild.id)
     if old_task and not old_task.done():
         old_task.cancel()
     recording_tasks[ctx.guild.id] = asyncio.create_task(recording_cycle(ctx.guild.id, voice))
-    await ctx.reply("Escucha por ciclos: 8 s grabando y 2 s procesando. Di ‘música’ y el título dentro de una ventana de grabación.")
+    await ctx.reply("Escucha activada con detección de voz. Di ‘música’ o ‘canción’ y el título cuando quieras pedir una canción.")
 
 
 @bot.command()

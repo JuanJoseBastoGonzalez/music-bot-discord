@@ -9,6 +9,7 @@ Bot para reproducir canciones en un canal de voz. Acepta solicitudes habladas y 
 - Bot de Discord invitado al servidor con permisos **Ver canal**, **Conectar**, **Hablar** y **Enviar mensajes**.
 - **Message Content Intent** activado en Developer Portal → aplicación → **Bot** → **Privileged Gateway Intents**.
 - Modelo español pequeño de Vosk en `model-es`.
+- WebRTC VAD (`webrtcvad-wheels`), instalado junto con el resto de dependencias.
 
 ## Instalación
 
@@ -50,7 +51,7 @@ No pegues el token en `main.py` ni lo compartas. El programa lee `DISCORD_TOKEN`
 
 La búsqueda revisa cinco resultados, descarta títulos que parecen tutoriales, reseñas o reacciones y prepara el audio en un archivo temporal antes de reproducirlo para evitar cortes del flujo. Prioriza los que YouTube identifica como música o que incluyen señales como “official audio”, “lyrics”, “official video”, VEVO o canales Topic. Es un filtro heurístico: si no encuentra un resultado con esas señales, pide artista y título o usa `!cancion` con más detalle.
 
-La escucha normal graba hasta 4 segundos y deja 2 segundos para procesar. Si deja de llegar voz durante 1,8 segundos y ya capturó al menos 1 segundo de audio, cierra antes la ventana y procesa la frase sin esperar al límite. Vosk calcula la confianza media de las palabras; por debajo de 0,45 el bot pide repetir en vez de ejecutar una acción. Cuando comienza una canción, detiene la captura. Mientras suena, hace una ventana de escucha de hasta 4 segundos cada 10 segundos. Si en esa ventana alguien pide otra, corta la actual y reproduce la nueva. Al pausar, vuelve de inmediato a la escucha para aceptar “continúa reproduciendo”; al reanudar, vuelve al monitoreo de la canción. Al terminar una canción vuelve a la escucha normal.
+La recepción usa WebRTC VAD para detectar voz en fragmentos de audio de 20 ms. Espera hasta 4 segundos por actividad, conserva 300 ms previos al inicio de voz para no cortar el comienzo de una palabra y cierra la frase después de 0,8 segundos de silencio, con un máximo de 8 segundos por frase. Vosk transcribe solo el audio de la frase detectada y calcula la confianza media de las palabras; por debajo de 0,45 el bot pide repetir en vez de ejecutar una acción. Cuando comienza una canción, detiene la captura. Mientras suena, abre una ventana VAD de hasta 4 segundos cada 10 segundos. Si en esa ventana alguien pide otra, corta la actual y reproduce la nueva. Al pausar, vuelve de inmediato a la escucha para aceptar órdenes; al reanudar, vuelve al monitoreo de la canción. Al terminar una canción vuelve a la escucha normal.
 
 Cada 78 segundos el bot ejecuta la recolección de basura de Python en un hilo de fondo y registra en consola cuántos objetos liberó. Esto reduce objetos no referenciados; no reinicia el proceso ni libera recursos que sigan en uso.
 
@@ -75,3 +76,4 @@ Cada 78 segundos el bot ejecuta la recolección de basura de Python en un hilo d
 | **“cámbiala por [título]”**, **“cambia la canción por [título]”** o **“cambia la por [título]”** | Cambia la canción actual por el título indicado. |
 | **“pausa la canción”**, **“pausa la música”**, **“detén la canción”** o **“para la música”** | Pausa la reproducción. Requiere una orden de pausa y la palabra “canción” o “música”. |
 | **“continúa la canción”**, **“reanuda la música”** o **“reproduce la canción”** | Reanuda la canción si está pausada. Requiere una orden de reanudación y “canción” o “música”. |
+| **“desconecta el bot”**, **“desconectar bot”**, **“sal del canal”** o **“salte del canal”** | Detiene la reproducción y la escucha, y desconecta el bot del canal de voz. |
