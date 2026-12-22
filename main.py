@@ -18,6 +18,7 @@ import audioop
 from discord.ext import commands
 from vosk import Model, KaldiRecognizer, SetLogLevel
 from discord.sinks import Sink
+from discord.voice.client import VoiceClient as DiscordVoiceClient
 
 TOKEN = os.getenv("DISCORD_TOKEN")
 PREFIX = "!"
@@ -41,6 +42,26 @@ FFMPEG_OPTIONS = "-vn -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
 MODEL_PATH = os.getenv("VOSK_MODEL_PATH", "model-es")
 SetLogLevel(-1)
 speech_model = Model(MODEL_PATH) if os.path.isdir(MODEL_PATH) else None
+
+
+class SafeVoiceClient(DiscordVoiceClient):
+    """Ignore late speaking-map events while Pycord swaps recording readers."""
+    def _add_ssrc(self, user_id: int, ssrc: int) -> None:
+        self._ssrc_to_id[ssrc] = user_id
+        self._id_to_ssrc[user_id] = ssrc
+        reader = self._reader
+        if hasattr(reader, "packet_router"):
+            reader.packet_router.set_user_id(ssrc, user_id)
+
+    def _remove_ssrc(self, *, user_id: int) -> None:
+        ssrc = self._id_to_ssrc.pop(user_id, None)
+        if ssrc is None:
+            return
+        reader = self._reader
+        speaking_timer = getattr(reader, "speaking_timer", None)
+        if speaking_timer is not None:
+            speaking_timer.drop_ssrc(ssrc)
+        self._ssrc_to_id.pop(ssrc, None)
 
 
 def refresh_windows_path():
@@ -98,10 +119,14 @@ class SpeechSink(Sink):
             mono_pcm = audioop.tomono(bytes(raw_pcm), 2, 0.5, 0.5)
             pcm, _ = audioop.ratecv(mono_pcm, 2, 1, 48000, 16000, None)
             recognizer = KaldiRecognizer(speech_model, 16000)
+            recognizer.SetWords(True)
             recognizer.AcceptWaveform(pcm)
-            text = json.loads(recognizer.FinalResult()).get("text", "").strip()
+            result = json.loads(recognizer.FinalResult())
+            text = result.get("text", "").strip()
             if text:
-                results.append((user_id, text))
+                word_confidences = [word.get("conf", 0.0) for word in result.get("result", [])]
+                confidence = sum(word_confidences) / len(word_confidences) if word_confidences else 0.0
+                results.append((user_id, text, confidence))
         self.audio_buffers.clear()
         self.users.clear()
         self.packet_counts.clear()
@@ -126,23 +151,39 @@ async def recording_cycle(guild_id: int, voice):
 
 async def record_window(guild_id: int, voice):
     sink = SpeechSink(guild_id)
-    print("Estado voz: GRABANDO (máximo 8 s; terminará tras 1.2 s de silencio)")
+    print("Estado voz: GRABANDO (máximo 4 s; terminará tras 1.8 s de silencio)")
     voice.start_recording(sink)
-    deadline = asyncio.get_running_loop().time() + 8
+    deadline = asyncio.get_running_loop().time() + 4
     while asyncio.get_running_loop().time() < deadline:
         await asyncio.sleep(0.2)
-        if sink.last_voice_packet_at and time.monotonic() - sink.last_voice_packet_at >= 1.2:
+        captured_bytes = sum(len(buffer) for buffer in sink.audio_buffers.values())
+        captured_seconds = captured_bytes / (48000 * 2 * 2)
+        if (
+            captured_seconds >= 1.0
+            and sink.last_voice_packet_at
+            and time.monotonic() - sink.last_voice_packet_at >= 1.8
+        ):
             print("Estado voz: silencio detectado; cerrando grabación antes del límite")
             break
     if voice.is_recording():
         voice.stop_recording()
+    captured_bytes = sum(len(buffer) for buffer in sink.audio_buffers.values())
     print("Estado voz: PROCESANDO durante 2 s; grabación detenida")
     results = await asyncio.to_thread(sink.transcribe_window)
-    for user_id, text in results:
-        print(f"Transcripción final ({user_id}): {text}")
+    for user_id, text, confidence in results:
+        print(f"Transcripción local ({user_id}, confianza {confidence:.2f}): {text}")
+        if confidence < 0.45:
+            print("Verificación local: confianza baja; se ignora esta frase para evitar una acción accidental")
+            await report_playback(guild_id, "No entendí bien la frase; repítela más claro o usa `!cancion`.")
+            continue
         await handle_transcript(guild_id, user_id, text)
     if not results:
-        print("Estado voz: no se reconoció voz en esta ventana")
+        if captured_bytes == 0 and sink.unknown_packets:
+            print(f"Estado voz: llegaron {sink.unknown_packets} paquetes sin usuario asociado (SSRC).")
+        elif captured_bytes == 0:
+            print("Estado voz: no llegó ningún paquete; habla dentro del canal durante la ventana GRABANDO y comprueba que Discord no esté en Push-to-Talk sin pulsar.")
+        else:
+            print(f"Estado voz: Vosk no reconoció palabras (audio capturado: {captured_bytes / (48000 * 2 * 2):.1f} s)")
     await asyncio.sleep(2)
 
 
@@ -170,14 +211,27 @@ def extract_voice_title(text: str) -> str:
     normalized = re.sub(r"[^\w\s'-]", " ", normalized)
     normalized = re.sub(r"\s+", " ", normalized).strip()
 
-    replacement = re.search(
-        r"(?<!\w)cambia(?:la|\s+la)(?:\s+cancion)?\s+(?:por|a)\s+(.+)", normalized
+    # Commands can appear anywhere in the transcript: Vosk often adds a name
+    # or a few filler words before the actual request.
+    replacement_patterns = (
+        r"(?<!\w)cambia(?:la|\s+la)(?:\s+cancion)?\s+(?:por|a)\s+(.+)",
+        r"(?<!\w)(?:pon(?:me)?\s+)?otra\s+(?:(?:la\s+)?cancion\s+)?(.+)",
+        r"(?<!\w)pon(?:me)?\s+(?:(?:la\s+)?cancion\s+)?(.+)",
+        r"(?<!\w)cambia\s+(?:(?:la\s+)?cancion\s+)?(?:por|a)\s+(.+)",
     )
-    if replacement:
-        return " ".join(replacement.group(1).split()[:8])
+    for pattern in replacement_patterns:
+        replacement = re.search(pattern, normalized)
+        if replacement:
+            title = replacement.group(1).strip()
+            if title:
+                return " ".join(title.split()[:8])
 
-    parts = [part.strip() for part in re.split(r"\bmusica\b", normalized) if part.strip()]
-    if parts:
+    if re.search(r"\b(?:musica|cancion)\b", normalized):
+        parts = [
+            part.strip()
+            for part in re.split(r"\b(?:musica|cancion)\b", normalized)
+            if part.strip()
+        ]
         # Vosk may include the wake phrase twice in one final transcript.
         # Collapse identical title chunks instead of searching the whole sentence.
         title = parts[-1]
@@ -189,14 +243,12 @@ async def handle_transcript(guild_id: int, user_id: int, text: str):
     guild = bot.get_guild(guild_id)
     if not guild:
         return
-    text_channel_id = text_channels.get(guild_id)
-    text_channel = bot.get_channel(text_channel_id) if text_channel_id else None
     member = guild.get_member(user_id)
     if not member or not member.voice or not member.voice.channel:
         return
     voice = guild.voice_client
     if voice is None or not voice.is_connected():
-        voice = await member.voice.channel.connect()
+        voice = await member.voice.channel.connect(cls=SafeVoiceClient)
         recording_tasks[guild_id] = asyncio.create_task(recording_cycle(guild_id, voice))
     elif voice.channel != member.voice.channel:
         await voice.move_to(member.voice.channel)
@@ -205,10 +257,12 @@ async def handle_transcript(guild_id: int, user_id: int, text: str):
         char for char in unicodedata.normalize("NFD", text.casefold())
         if unicodedata.category(char) != "Mn"
     )
-    if text_channel:
-        await text_channel.send(f"🎙️ Escuché: **{discord.utils.escape_markdown(text)}**")
-
-    if re.search(r"\b(pausa|paus[aá])\b", normalized):
+    pause_command = re.search(
+        r"\b(?:pausa|pausar|pausala|pausarla|para|parar|deten|detener|detenla|stop)\b"
+        r".*\b(?:cancion|musica)\b",
+        normalized,
+    )
+    if pause_command:
         if voice.is_paused():
             await report_playback(guild_id, "La canción ya estaba pausada.")
         elif voice.is_playing():
@@ -221,7 +275,12 @@ async def handle_transcript(guild_id: int, user_id: int, text: str):
             await report_playback(guild_id, "No hay una canción reproduciéndose para pausar.")
         return
 
-    if re.search(r"\b(continua|reanuda|sigue)\b", normalized):
+    resume_command = re.search(
+        r"\b(?:continua|continuar|reanuda|reanudar|sigue|seguir|retoma|retomar|play|reproduce|reproducir)\b"
+        r".*\b(?:cancion|musica)\b",
+        normalized,
+    )
+    if resume_command:
         if voice.is_paused():
             voice.resume()
             monitor_tasks[guild_id] = asyncio.create_task(monitor_song(guild_id, voice))
@@ -266,6 +325,36 @@ def after_playback(guild_id: int, audio_file: str):
     return callback
 
 
+def search_music_result(query: str):
+    """Prefer music-category results and reject obvious tutorials/reviews."""
+    options = {**YDL_OPTIONS, "default_search": None}
+    with yt_dlp.YoutubeDL(options) as ydl:
+        result = ydl.extract_info(f"ytsearch5:{query}", download=False)
+    entries = result.get("entries", []) if result else []
+    rejected = re.compile(r"\b(tutorial|how to|lesson|review|reaction|analysis|explicacion|tutoriales|reseña|resena)\b", re.I)
+    title_tokens = set(re.findall(r"\w+", query.casefold()))
+    scored = []
+    for item in entries:
+        if not item:
+            continue
+        title = item.get("title", "")
+        if rejected.search(title):
+            continue
+        categories = {str(category).casefold() for category in (item.get("categories") or [])}
+        searchable = f"{title} {item.get('channel','')} {item.get('uploader','')} {item.get('channel_id','')}".casefold()
+        music_signal = "music" in categories or bool(re.search(
+            r"\b(official audio|official video|lyrics|lyric video|music video|vevo|topic)\b", searchable
+        ))
+        if not music_signal:
+            continue
+        overlap = sum(1 for token in title_tokens if len(token) > 2 and token in title.casefold())
+        scored.append((overlap, item))
+    if not scored:
+        raise ValueError("No encontré un resultado claramente musical. Prueba con artista y título, o usa !cancion.")
+    scored.sort(key=lambda pair: pair[0], reverse=True)
+    return scored[0][1]
+
+
 async def finish_track(guild_id: int):
     queue = queues.get(guild_id)
     if queue:
@@ -304,21 +393,23 @@ async def play_next(guild_id: int):
         if not permissions.connect or not permissions.speak:
             await report_playback(guild_id, "❌ Necesito los permisos **Conectar** y **Hablar** en ese canal de voz.")
             return
+        selected = await asyncio.to_thread(search_music_result, query)
+        song_url = selected.get("webpage_url") or selected.get("url")
+        if not song_url:
+            raise ValueError("El resultado musical no tiene URL reproducible.")
         download_options = {
             **YDL_OPTIONS,
-            "outtmpl": os.path.join(tempfile.gettempdir(), "pepinillo_voice_%(id)s.%(ext)s"),
+            "outtmpl": os.path.join(tempfile.gettempdir(), f"pepinillo_voice_{guild_id}_%(id)s.%(ext)s"),
         }
         with yt_dlp.YoutubeDL(download_options) as ydl:
-            info = await asyncio.to_thread(ydl.extract_info, query, download=True)
-        if "entries" in info:
-            info = next((item for item in info["entries"] if item), None)
+            info = await asyncio.to_thread(ydl.extract_info, song_url, download=True)
         if not info:
             raise ValueError("No encontré esa canción.")
         downloads = info.get("requested_downloads") or []
         audio_file = (downloads[0].get("filepath") if downloads else None) or info.get("filepath")
         if not audio_file or not os.path.isfile(audio_file):
             raise RuntimeError("yt-dlp no creó el archivo de audio local.")
-        song_url = info.get("webpage_url") or info.get("original_url")
+        song_url = info.get("webpage_url") or info.get("original_url") or song_url
         text_channel_id = text_channels.get(guild_id)
         text_channel = bot.get_channel(text_channel_id) if text_channel_id else None
         if text_channel and song_url:
@@ -329,8 +420,8 @@ async def play_next(guild_id: int):
         if old_monitor and not old_monitor.done():
             old_monitor.cancel()
         monitor_tasks[guild_id] = asyncio.create_task(monitor_song(guild_id, guild.voice_client))
-        await report_playback(guild_id, "▶️ Reproduciendo el archivo de audio en el canal de voz.")
-        print(f"Reproduciendo: {info.get('title', query)}")
+        await report_playback(guild_id, f"▶️ Reproduciendo **{discord.utils.escape_markdown(info.get('title', query))}** desde audio preparado.")
+        print(f"Reproducción local iniciada: {info.get('title', query)}")
     except Exception as exc:
         if audio_file and os.path.isfile(audio_file):
             os.remove(audio_file)
@@ -365,7 +456,7 @@ async def on_message(message: discord.Message):
         else:
             voice = message.guild.voice_client
             if voice is None:
-                voice = await member.voice.channel.connect()
+                voice = await member.voice.channel.connect(cls=SafeVoiceClient)
             elif voice.channel != member.voice.channel:
                 await voice.move_to(member.voice.channel)
             queue = queues.setdefault(message.guild.id, deque())
@@ -384,7 +475,7 @@ async def entrar(ctx: commands.Context):
         return
     voice = ctx.guild.voice_client
     if voice is None:
-        voice = await ctx.author.voice.channel.connect()
+        voice = await ctx.author.voice.channel.connect(cls=SafeVoiceClient)
     elif voice.channel != ctx.author.voice.channel:
         await voice.move_to(ctx.author.voice.channel)
     text_channels[ctx.guild.id] = ctx.channel.id
@@ -494,7 +585,7 @@ async def cancion(ctx: commands.Context, *, titulo: str = ""):
         return
     voice = ctx.guild.voice_client
     if voice is None:
-        voice = await ctx.author.voice.channel.connect()
+        voice = await ctx.author.voice.channel.connect(cls=SafeVoiceClient)
     elif voice.channel != ctx.author.voice.channel:
         await voice.move_to(ctx.author.voice.channel)
     text_channels[ctx.guild.id] = ctx.channel.id

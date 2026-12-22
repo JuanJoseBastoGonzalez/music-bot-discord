@@ -45,14 +45,16 @@ No pegues el token en `main.py` ni lo compartas. El programa lee `DISCORD_TOKEN`
 
 1. Inicia el bot y entra tú al canal de voz.
 2. Escribe `!entrar` en un canal de texto del servidor. La consola indicará cuándo graba y cuándo procesa.
-3. Durante la escucha, di **“música”** seguido del título. La búsqueda por voz toma hasta ocho palabras. También reconoce frases como **“pausa la canción”**, **“continúa reproduciendo”** y **“cámbiala por [título]”**.
+3. Durante la escucha, di **“música”** o **“canción”** seguido del título; la palabra clave puede aparecer después de otras palabras, por ejemplo: “Diego, canción, Mago de Oz”. La búsqueda por voz toma hasta ocho palabras. Para pausar o reanudar, menciona tanto la acción como **“canción”** o **“música”**, así las palabras sueltas de una conversación no activan esos comandos.
 4. También puedes escribir `!cancion nombre de la canción`. Debes estar en un canal de voz; esta solicitud reemplaza la canción actual.
 
-La escucha normal graba hasta 8 segundos y deja 2 segundos para procesar. Si deja de llegar voz durante 1,2 segundos, cierra antes la ventana y procesa la frase sin esperar al límite. Cuando comienza una canción, detiene la captura. Mientras suena, hace una ventana de escucha de hasta 8 segundos cada 10 segundos. Si en esa ventana alguien pide otra, corta la actual y reproduce la nueva. Al pausar, vuelve de inmediato a la escucha para aceptar “continúa reproduciendo”; al reanudar, vuelve al monitoreo de la canción. Al terminar una canción vuelve a la escucha normal.
+La búsqueda revisa cinco resultados, descarta títulos que parecen tutoriales, reseñas o reacciones y prepara el audio en un archivo temporal antes de reproducirlo para evitar cortes del flujo. Prioriza los que YouTube identifica como música o que incluyen señales como “official audio”, “lyrics”, “official video”, VEVO o canales Topic. Es un filtro heurístico: si no encuentra un resultado con esas señales, pide artista y título o usa `!cancion` con más detalle.
+
+La escucha normal graba hasta 4 segundos y deja 2 segundos para procesar. Si deja de llegar voz durante 1,8 segundos y ya capturó al menos 1 segundo de audio, cierra antes la ventana y procesa la frase sin esperar al límite. Vosk calcula la confianza media de las palabras; por debajo de 0,45 el bot pide repetir en vez de ejecutar una acción. Cuando comienza una canción, detiene la captura. Mientras suena, hace una ventana de escucha de hasta 4 segundos cada 10 segundos. Si en esa ventana alguien pide otra, corta la actual y reproduce la nueva. Al pausar, vuelve de inmediato a la escucha para aceptar “continúa reproduciendo”; al reanudar, vuelve al monitoreo de la canción. Al terminar una canción vuelve a la escucha normal.
 
 Cada 78 segundos el bot ejecuta la recolección de basura de Python en un hilo de fondo y registra en consola cuántos objetos liberó. Esto reduce objetos no referenciados; no reinicia el proceso ni libera recursos que sigan en uso.
 
-## Comandos
+## Comandos escritos en Discord
 
 | Comando | Acción |
 | --- | --- |
@@ -63,3 +65,13 @@ Cada 78 segundos el bot ejecuta la recolección de basura de Python en un hilo d
 | `!play` | Alias de reanudar; solo funciona cuando la canción está pausada. |
 | `!otra` | Detiene la canción y reactiva la escucha para pedir otra por voz. |
 | `!salir` | Detiene reproducción/grabación y desconecta el bot. |
+
+## Comandos por voz
+
+| Puedes decir | Acción |
+| --- | --- |
+| **“música [título]”** o **“canción [título]”** | Busca y reproduce el título. La palabra clave puede aparecer después de otras palabras. |
+| **“pon [título]”**, **“ponme [título]”** o **“pon otra [título]”** | Busca el título y cambia a la nueva canción. |
+| **“cámbiala por [título]”**, **“cambia la canción por [título]”** o **“cambia la por [título]”** | Cambia la canción actual por el título indicado. |
+| **“pausa la canción”**, **“pausa la música”**, **“detén la canción”** o **“para la música”** | Pausa la reproducción. Requiere una orden de pausa y la palabra “canción” o “música”. |
+| **“continúa la canción”**, **“reanuda la música”** o **“reproduce la canción”** | Reanuda la canción si está pausada. Requiere una orden de reanudación y “canción” o “música”. |
